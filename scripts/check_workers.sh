@@ -34,9 +34,39 @@ log() {
     echo "[$ts] $*" | tee -a "$LOG_FILE"
 }
 
+# 告警去重 + 节流（2026-12-07）
+#   2026-11-24 起 13 天里每 5 分钟弹一次 macOS 通知，累计 16177 条 ALERT。
+#   原因：worker 起不来 → 条件不变 → 每次都当新告警弹。
+#   现在：① 同一告警内容不重复弹（签名去重）② 全局节流（默认 60 分钟最多一次通知）
+#   日志仍然每次都写（保留完整证据），只是不再刷屏。
+NOTIFY_STATE_FILE="/tmp/video-clipper-watchdog-notify.state"
+NOTIFY_THROTTLE_SECONDS="${WATCHDOG_NOTIFY_THROTTLE:-3600}"
+
 notify() {
     local title="$1"
     local msg="$2"
+    local sig now last_ts sig_last
+    now=$(date +%s)
+    sig=$(printf '%s|%s' "$title" "$msg" | shasum 2>/dev/null | cut -c1-32)
+    [ -z "$sig" ] && sig="${title}|${msg}"
+
+    if [ -f "$NOTIFY_STATE_FILE" ]; then
+        last_ts=$(grep -o '"last_ts":[0-9]*' "$NOTIFY_STATE_FILE" 2>/dev/null | grep -o '[0-9]*')
+        sig_last=$(grep -o '"sig":"[^"]*"' "$NOTIFY_STATE_FILE" 2>/dev/null | cut -d'"' -f4)
+    fi
+    last_ts="${last_ts:-0}"
+    sig_last="${sig_last:-}"
+
+    if [ "$sig" = "$sig_last" ] && [ $(( now - last_ts )) -lt "$NOTIFY_THROTTLE_SECONDS" ]; then
+        log "ALERT(suppressed): [$title] $msg"
+        return 0
+    fi
+    if [ $(( now - last_ts )) -lt "$NOTIFY_THROTTLE_SECONDS" ]; then
+        printf '{"last_ts":%s,"sig":"%s"}' "$now" "$sig" > "$NOTIFY_STATE_FILE"
+        log "ALERT(throttled): [$title] $msg"
+        return 0
+    fi
+    printf '{"last_ts":%s,"sig":"%s"}' "$now" "$sig" > "$NOTIFY_STATE_FILE"
     osascript -e "display notification \"$msg\" with title \"$title\" subtitle \"$WORKSPACE\"" 2>/dev/null || true
     logger -t video-clipper-watchdog "[$title] $msg" 2>/dev/null || true
     log "ALERT: [$title] $msg"
@@ -47,7 +77,13 @@ notify() {
 # 用 awk $18 == "processing" 精确匹配 (不是 substring, 避免 processing_beta/mix 误匹配)
 list_workers_by_queue() {
     local queue="$1"
-    ps aux | grep "celery -A backend.core.celery_app worker" | grep -v grep | awk -v q="$queue" '$18 == q {print $2}'
+    # v2.2.8 原实现用 `awk '$18 == q'` —— 依赖 ps 的字段位置，而命令形态会变
+    # （`celery -A ...` vs `python -m celery -A ...` vs 带 `-n`/`--max-tasks-per-child`）。
+    # 实测 2026-12-07：`python -m celery` 形态下队列名在 $19，$18 是 `-Q`
+    # → 恒不匹配 → 计数恒 0 → 误判「worker 全没了」→ 无限重启（16177 次 ALERT / 13 天）。
+    # 改为扫描 `-Q <queue>` 相邻字段对，与命令形态无关。
+    ps aux | grep "celery -A backend.core.celery_app worker" | grep -v grep \
+      | awk -v q="$queue" '{ for (i=1;i<=NF;i++) if ($i=="-Q" && $(i+1)==q) { print $2; break } }'
 }
 
 # v2.2.23: 拿 worker 实际 CELERY_BROKER_URL (从 ps eww 读 env)
@@ -215,6 +251,75 @@ _should_inline_workers() {
     lsof -nP -iTCP:$port -sTCP:LISTEN -t 2>/dev/null | head -1 | grep -q . && return 0 || return 1
 }
 
+# === 按需策略门控（2026-12-07）===
+# 工作区既有约定：Video Clipper「按需」运行 —— 无任务则不启后端/Worker。
+# 原 watchdog 无条件拉起整套 release+beta+mix 栈（7 worker + 2 uvicorn），
+# 与该约定冲突；实测 2026-11-24 起 13 天无任何真实任务，却每 5 分钟尝试拉起一次。
+# 现在：某组只有在自己的队列里**确实有待处理任务**时才拉起。
+# 覆盖：设 WATCHDOG_ALWAYS_ON=1 恢复「常驻拉起」旧行为。
+# 注意：db0/processing_mix 与 db1/processing 是**孤儿队列**（无对应 worker 监听），
+#       属于测试/已删项目的残留，不作为拉起依据。
+# ⚠️ 2026-12-07 23:xx 修：launchd 的 PATH 不含 Homebrew → `redis-cli` 找不到
+#    → queue_len 返回空 → 待处理数恒为 0 → 「按需门控」永远判「无任务」
+#    → **真实任务到达时也不会拉起 worker**（09:16 那次修复的验证是在交互式 shell 里跑的，
+#      PATH 含 /opt/homebrew/bin，所以「实测 0 告警 0 拉起」是假绿）。
+#    教训：**测试环境必须等于运行环境**（launchd ≠ 终端）。
+REDIS_CLI="${REDIS_CLI:-}"
+if [ -z "$REDIS_CLI" ]; then
+    for cand in /opt/homebrew/bin/redis-cli /usr/local/bin/redis-cli /usr/bin/redis-cli; do
+        [ -x "$cand" ] && { REDIS_CLI="$cand"; break; }
+    done
+fi
+[ -z "$REDIS_CLI" ] && REDIS_CLI="$(command -v redis-cli 2>/dev/null || true)"
+
+# 测量失败标记（全局）：空值 ≠ 0，必须能被上层看见
+QUEUE_MEASURE_FAILED=0
+
+logerr() {  # 只写文件 + stderr，**不污染 stdout**（stdout 会被 $(...) 捕获）
+    local ts
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    printf '[%s] %s\n' "$ts" "$*" >> "$LOG_FILE"
+    printf '[%s] %s\n' "$ts" "$*" >&2
+}
+
+queue_len() {  # $1=redis db  $2=queue name
+    local out
+    if [ -z "$REDIS_CLI" ] || [ ! -x "$REDIS_CLI" ]; then
+        logerr "ERROR: redis-cli 不可用（REDIS_CLI='$REDIS_CLI'），无法测量队列长度 db$1/$2"
+        QUEUE_MEASURE_FAILED=1
+        echo 0
+        return 0
+    fi
+    out="$("$REDIS_CLI" -n "$1" llen "$2" 2>/dev/null | tr -d '[:space:]')"
+    if ! printf '%s' "$out" | grep -qE '^[0-9]+$'; then
+        logerr "ERROR: 队列长度测量失败 db$1/$2，原始输出='$out'"
+        QUEUE_MEASURE_FAILED=1
+        echo 0
+        return 0
+    fi
+    echo "$out"
+}
+ALWAYS_ON="${WATCHDOG_ALWAYS_ON:-0}"
+pending_release=$(queue_len 0 processing)
+pending_beta=$(queue_len 1 processing_beta)
+pending_mix=$(queue_len 0 processing_mix)
+pending_mix_beta=$(queue_len 1 processing_mix_beta)
+orphan_mix=$(queue_len 1 processing_mix)
+orphan_processing=$(queue_len 1 processing)
+total_pending=$(( pending_release + pending_beta + pending_mix + pending_mix_beta ))
+
+log "queue depth: release(db0/processing)=$pending_release beta(db1/processing_beta)=$pending_beta mix(db0/processing_mix)=$pending_mix mix_beta(db1/processing_mix_beta)=$pending_mix_beta | orphan: db1/processing_mix=$orphan_mix db1/processing=$orphan_processing"
+
+should_start() {  # $1=该组待处理数
+    if [ "$ALWAYS_ON" = "1" ]; then return 0; fi
+    [ "${1:-0}" -gt 0 ]
+}
+
+# 测量失败时绝不能「静默当作 0」（=永远不拉起）：显式告警 + 保守放行给人工判断
+if [ "$QUEUE_MEASURE_FAILED" -eq 1 ]; then
+    notify "Worker Watchdog" "队列长度测量失败（redis-cli 不可用或返回非数字），按需门控已失效，需人工修复"
+fi
+
 # === 主检查 ===
 
 # 1. Release worker (3 expected)
@@ -225,7 +330,9 @@ if [ -n "$release_pids" ]; then
     release_count=$(echo "$release_pids" | wc -l | tr -d ' ')
 fi
 if [ "$release_count" -lt 3 ]; then
-    if _should_inline_workers 8000; then
+    if ! should_start "$pending_release"; then
+        log "按需策略: release 无待处理任务 (db0/processing=$pending_release), 不拉起 worker"
+    elif _should_inline_workers 8000; then
         log "WARN: release workers=$release_count < 3, uvicorn :8000 在跑, inline 启 3 worker"
         notify "Worker Watchdog" "release worker 不足 ($release_count/3), inline 启 (uvicorn 在跑)"
         start_release_workers
@@ -283,7 +390,9 @@ if [ "$beta_count" -ge 1 ]; then
     fi
 fi
 if [ "$beta_count" -lt 3 ]; then
-    if _should_inline_workers 8030; then
+    if ! should_start "$pending_beta"; then
+        log "按需策略: beta 无待处理任务 (db1/processing_beta=$pending_beta), 不拉起 worker"
+    elif _should_inline_workers 8030; then
         log "WARN: beta workers=$beta_count < 3, uvicorn :8030 在跑, inline 启 3 worker"
         notify "Worker Watchdog" "beta worker 不足 ($beta_count/3), inline 启 (uvicorn 在跑)"
         start_beta_workers
@@ -331,9 +440,13 @@ if [ "$mix_count" -ge 1 ]; then
 fi
 
 if [ "$mix_count" -lt 1 ]; then
-    log "WARN: mix workers=$mix_count < 1, inline 启"
-    notify "Worker Watchdog" "mix worker 死了, 自动重启"
-    start_mix_worker
+    if ! should_start $(( pending_mix + pending_mix_beta )); then
+        log "按需策略: mix 无待处理任务 (db0/processing_mix=$pending_mix, db1/processing_mix_beta=$pending_mix_beta), 不拉起 worker"
+    else
+        log "WARN: mix workers=$mix_count < 1, inline 启"
+        notify "Worker Watchdog" "mix worker 死了, 自动重启"
+        start_mix_worker
+    fi
 elif [ "$mix_count" -gt 1 ]; then
     # v2.2.8 修复: 之前 grep 'processing' 误匹配导致多启, 现在多就杀多余留新
     log "WARN: mix workers=$mix_count > 1, 杀多余留最新"
@@ -365,10 +478,18 @@ if [ "$mix_count" -ge 1 ]; then
 fi
 
 # 4. Uvicorn 端口检查 (端口无人监听 = 告警, 不自动重启 — uvicorn 跟 start 脚本绑一起启)
-for port in 8000 8030; do
-    if ! lsof -i ":$port" > /dev/null 2>&1; then
-        notify "Worker Watchdog" "uvicorn 端口 $port 无人监听"
-        log "ALERT: uvicorn :$port 无人监听"
+# 端口告警同样受按需门控：**无待处理任务时后端不运行是预期状态**，不是故障。
+# 只有当该组确实有待处理任务、却没人监听端口时，才算真异常。
+for spec in "8000:$pending_release" "8030:$pending_beta"; do
+    port="${spec%%:*}"
+    pend="${spec##*:}"
+    if ! lsof -nP -iTCP:"$port" -sTCP:LISTEN > /dev/null 2>&1; then
+        if should_start "$pend"; then
+            notify "Worker Watchdog" "uvicorn 端口 $port 无人监听 (但队列有 $pend 个待处理任务)"
+            log "ALERT: uvicorn :$port 无人监听 (队列有 $pend 个待处理任务)"
+        else
+            log "按需策略: uvicorn :$port 未监听属预期 (该组队列待处理 $pend)"
+        fi
     fi
 done
 
@@ -376,6 +497,6 @@ done
 release_count=$(list_workers_by_queue processing | wc -l | tr -d ' ')
 beta_count=$(list_workers_by_queue processing_beta | wc -l | tr -d ' ')
 mix_count_now=$(list_workers_by_queue processing_mix | wc -l | tr -d ' ')
-uv8000=$(lsof -i :8000 -t 2>/dev/null | wc -l | tr -d ' ')
-uv8030=$(lsof -i :8030 -t 2>/dev/null | wc -l | tr -d ' ')
+uv8000=$(lsof -nP -iTCP:8000 -sTCP:LISTEN -t 2>/dev/null | wc -l | tr -d ' ')
+uv8030=$(lsof -nP -iTCP:8030 -sTCP:LISTEN -t 2>/dev/null | wc -l | tr -d ' ')
 log "tick done: release=$release_count beta=$beta_count mix=$mix_count_now uvicorn :8000=$uv8000 :8030=$uv8030"
